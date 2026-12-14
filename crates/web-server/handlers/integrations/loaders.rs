@@ -220,6 +220,7 @@ pub async fn new_loader(
 
     let integration_form = IntegrationForm {
         visibility: web_pages::visibility_to_string(db::Visibility::Private),
+        catalog_specs: catalog_specs(&transaction).await?,
         ..Default::default()
     };
 
@@ -252,17 +253,12 @@ pub async fn select_loader(
         .all()
         .await?
         .into_iter()
-        .map(|spec| {
-            let spec_json =
-                serde_json::to_string(&spec.spec).unwrap_or_else(|_| spec.spec.to_string());
-
-            PrebuiltSpec {
-                slug: spec.slug,
-                title: spec.title,
-                description: spec.description,
-                spec_json,
-                logo_data_url: spec.logo_url,
-            }
+        .map(|spec| PrebuiltSpec {
+            id: spec.id,
+            slug: spec.slug,
+            title: spec.title,
+            description: spec.description,
+            logo_data_url: spec.logo_url,
         })
         .collect();
 
@@ -294,12 +290,12 @@ pub async fn edit_loader(
         .one()
         .await?;
 
-    let integration_form = if let Some(definition) = &integration.definition {
+    let mut integration_form = if let Some(definition) = &integration.definition {
         IntegrationForm {
             id: Some(integration.id),
             openapi_spec: serde_json::to_string(&definition).unwrap_or("".to_string()),
             visibility: web_pages::visibility_to_string(integration.visibility),
-            error: None,
+            ..Default::default()
         }
     } else {
         IntegrationForm {
@@ -307,6 +303,11 @@ pub async fn edit_loader(
             ..Default::default()
         }
     };
+    integration_form.openapi_spec_id = integration
+        .openapi_spec_id
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    integration_form.catalog_specs = catalog_specs(&transaction).await?;
 
     let i18n = db::i18n::global();
     i18n.ensure_locale("en").await;
@@ -318,4 +319,18 @@ pub async fn edit_loader(
         web_pages::integrations::upsert::page(team_id, rbac, integration_form, locale.as_str());
 
     Ok(Html(html))
+}
+
+/// APIs catalog entries a team integration can be linked to: the same list the
+/// select page offers.
+async fn catalog_specs(
+    transaction: &db::Transaction<'_>,
+) -> Result<Vec<(i32, String)>, CustomError> {
+    Ok(queries::openapi_specs::active()
+        .bind(transaction)
+        .all()
+        .await?
+        .into_iter()
+        .map(|spec| (spec.id, spec.title))
+        .collect())
 }

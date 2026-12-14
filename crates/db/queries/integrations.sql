@@ -1,4 +1,4 @@
---: Integration(definition?)
+--: Integration(definition?, openapi_spec_id?)
 
 --! integrations : Integration
 SELECT
@@ -7,6 +7,7 @@ SELECT
     integration_type,
     visibility,
     definition,
+    openapi_spec_id,
     -- Convert times to ISO 8601 string.
     trim(both '"' from to_json(i.created_at)::text) as created_at,
     trim(both '"' from to_json(i.updated_at)::text) as updated_at
@@ -35,6 +36,7 @@ SELECT
     integration_type,
     visibility,
     definition,
+    openapi_spec_id,
     -- Convert times to ISO 8601 string.
     trim(both '"' from to_json(i.created_at)::text) as created_at,
     trim(both '"' from to_json(i.updated_at)::text) as updated_at
@@ -58,13 +60,14 @@ WHERE
 ORDER BY updated_at;
 
 
---! insert(definition?)
+--! insert(definition?, openapi_spec_id?)
 INSERT INTO integrations.integrations (
     team_id,
     name,
     definition,
     integration_type,
     visibility,
+    openapi_spec_id,
     created_by
 )
 VALUES(
@@ -73,18 +76,20 @@ VALUES(
     :definition,
     :integration_type,
     :visibility,
+    :openapi_spec_id,
     current_app_user()
 )
 RETURNING id;
 
---! update(definition?)
+--! update(definition?, openapi_spec_id?)
 UPDATE
     integrations.integrations
 SET
     name = :name,
     definition = :definition,
     integration_type = :integration_type,
-    visibility = :visibility
+    visibility = :visibility,
+    openapi_spec_id = :openapi_spec_id
 WHERE
     id = :id
 AND
@@ -109,3 +114,15 @@ AND
         FROM iam.team_users
         WHERE user_id = current_app_user()
     );
+
+-- Replaces the definition of every integration linked to a catalog spec.
+-- Crosses teams on purpose: only called from the sys-admin spec update.
+-- Credentials live in the connection tables and are not touched.
+--! sync_from_spec
+UPDATE
+    integrations.integrations
+SET
+    definition = :spec,
+    updated_at = NOW()
+WHERE
+    openapi_spec_id = :openapi_spec_id;

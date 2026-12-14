@@ -1,5 +1,7 @@
 mod actions;
 mod loader;
+#[cfg(test)]
+mod sync_tests;
 
 pub use actions::*;
 pub use loader::*;

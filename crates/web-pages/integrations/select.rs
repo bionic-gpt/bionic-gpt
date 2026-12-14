@@ -9,10 +9,10 @@ use dioxus::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrebuiltSpec {
+    pub id: i32,
     pub slug: String,
     pub title: String,
     pub description: Option<String>,
-    pub spec_json: String,
     pub logo_data_url: Option<String>,
 }
 
@@ -95,10 +95,12 @@ pub fn page(team_id: String, rbac: Rbac, specs: Vec<PrebuiltSpec>, locale: &str)
                                             name: "visibility",
                                             value: private_visibility.clone(),
                                         }
-                                        textarea {
-                                            class: "hidden",
-                                            name: "openapi_spec",
-                                            "{spec.spec_json}"
+                                        // The server loads the spec and keeps the
+                                        // integration in sync with this catalog entry.
+                                        input {
+                                            r#type: "hidden",
+                                            name: "openapi_spec_id",
+                                            value: "{spec.id}",
                                         }
                                         Button {
                                             button_type: ButtonType::Submit,
