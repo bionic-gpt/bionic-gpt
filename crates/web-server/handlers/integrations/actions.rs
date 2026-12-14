@@ -214,3 +214,24 @@ pub async fn new_action(
         .into_response()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The bodies the select page and the edit page actually post.
+    #[test]
+    fn integration_forms_deserialize_with_and_without_spec_text() {
+        let select: IntegrationForm =
+            serde_urlencoded::from_str("visibility=Private&openapi_spec_id=3").unwrap();
+        assert_eq!(select.openapi_spec_id, "3");
+        assert!(select.openapi_spec.is_empty());
+
+        let edit: IntegrationForm =
+            serde_urlencoded::from_str("id=5&openapi_spec_id=&openapi_spec=%7B%7D&visibility=Team")
+                .unwrap();
+        assert_eq!(edit.id, Some(5));
+        assert_eq!(edit.openapi_spec, "{}");
+        assert!(edit.openapi_spec_id.is_empty());
+    }
+}

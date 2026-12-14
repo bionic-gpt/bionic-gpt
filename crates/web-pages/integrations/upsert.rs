@@ -10,6 +10,9 @@ use validator::Validate;
 #[derive(Deserialize, Validate, Default, Debug)]
 pub struct IntegrationForm {
     pub id: Option<i32>,
+    /// Absent when the select page posts only a catalog id; the server then
+    /// fills it from the catalog before validating.
+    #[serde(default)]
     #[validate(length(min = 1, message = "OpenAPI specification is required"))]
     pub openapi_spec: String,
     pub visibility: String,
