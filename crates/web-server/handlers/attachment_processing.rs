@@ -48,18 +48,44 @@ pub async fn extract_markdown(bytes: &[u8], file_name: &str) -> Result<String, C
         .map_err(|error| {
             CustomError::ExternalApi(format!("Invalid Xberg extraction response: {error}"))
         })?;
-    let content = results
-        .first()
-        .map(|result| result.content.trim())
-        .filter(|content| !content.is_empty())
-        .ok_or_else(|| CustomError::ExternalApi("Xberg returned empty content".to_string()))?;
+    content_or_placeholder(&results, file_name)
+}
 
+/// Images without text (photos, charts) come back with empty content: keep the attachment
+/// rather than failing the whole message.
+fn content_or_placeholder(
+    results: &[ExtractionResult],
+    file_name: &str,
+) -> Result<String, CustomError> {
+    let result = results
+        .first()
+        .ok_or_else(|| CustomError::ExternalApi("Xberg returned no results".to_string()))?;
+    let content = result.content.trim();
+    if content.is_empty() {
+        return Ok(format!(
+            "No text could be extracted from {file_name}. The original file is available at the path listed under Current attachments."
+        ));
+    }
     Ok(content.to_string())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ExtractionResponse;
+    use super::{content_or_placeholder, ExtractionResponse};
+
+    #[test]
+    fn empty_content_becomes_placeholder() {
+        let results = serde_json::from_str::<ExtractionResponse>(r#"[{"content":"  "}]"#)
+            .unwrap()
+            .into_results();
+        let content = content_or_placeholder(&results, "photo.png").unwrap();
+        assert!(content.starts_with("No text could be extracted from photo.png."));
+        let text = serde_json::from_str::<ExtractionResponse>(r#"[{"content":" hi "}]"#)
+            .unwrap()
+            .into_results();
+        assert_eq!(content_or_placeholder(&text, "a.pdf").unwrap(), "hi");
+        assert!(content_or_placeholder(&[], "a.pdf").is_err());
+    }
 
     #[test]
     fn parses_xberg_results_envelope() {
