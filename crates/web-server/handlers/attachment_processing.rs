@@ -22,9 +22,31 @@ impl ExtractionResponse {
     }
 }
 
-pub async fn extract_markdown(bytes: &[u8], file_name: &str) -> Result<String, CustomError> {
+/// Never fails: if the doc-engine is unreachable or errors, the attachment is still stored with
+/// a placeholder so the message goes through; the failure is logged for operators.
+pub async fn extract_markdown(bytes: &[u8], file_name: &str) -> String {
     let endpoint = std::env::var("KREUZBERG_API_ENDPOINT")
         .unwrap_or_else(|_| "http://doc-engine:8000".to_string());
+    extract_or_placeholder(&endpoint, bytes, file_name).await
+}
+
+async fn extract_or_placeholder(endpoint: &str, bytes: &[u8], file_name: &str) -> String {
+    match request_extraction(endpoint, bytes, file_name).await {
+        Ok(content) => content,
+        Err(error) => {
+            tracing::error!("Text extraction failed for attachment {file_name}: {error}");
+            format!(
+                "Text extraction was unavailable for {file_name}. The original file is available at the path listed under Current attachments."
+            )
+        }
+    }
+}
+
+async fn request_extraction(
+    endpoint: &str,
+    bytes: &[u8],
+    file_name: &str,
+) -> Result<String, CustomError> {
     let part = Part::bytes(bytes.to_vec()).file_name(file_name.to_string());
     let response = reqwest::Client::new()
         .post(format!("{}/extract", endpoint.trim_end_matches('/')))
@@ -71,7 +93,14 @@ fn content_or_placeholder(
 
 #[cfg(test)]
 mod tests {
-    use super::{content_or_placeholder, ExtractionResponse};
+    use super::{content_or_placeholder, extract_or_placeholder, ExtractionResponse};
+
+    #[tokio::test]
+    async fn unreachable_extractor_becomes_placeholder() {
+        // Port 9 (discard) has nothing listening, so the request fails to connect.
+        let content = extract_or_placeholder("http://127.0.0.1:9", b"data", "notes.pdf").await;
+        assert!(content.starts_with("Text extraction was unavailable for notes.pdf."));
+    }
 
     #[test]
     fn empty_content_becomes_placeholder() {
