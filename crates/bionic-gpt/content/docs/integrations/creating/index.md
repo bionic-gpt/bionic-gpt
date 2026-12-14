@@ -45,6 +45,10 @@ paths:
 
 The imported spec must have a valid `info.title`; Bionic uses `info.x-bionic-slug` when supplied, otherwise it derives the slug from the title. The `info.x-logo.url` value is used as the integration icon. Review the generated tools and permissions before making an integration available to users.
 
+### Large APIs
+
+By default every operation becomes its own function, alongside `<slug>_find` and `<slug>_describe` for searching them. For an API with hundreds or thousands of operations, set `info.x-bionic-functions: request` instead. The model then gets three functions: `<slug>_find` to search operations by keyword, `<slug>_describe("GET /path")` to read an operation's query parameters, headers and body, and `<slug>_request(method, path, query=..., body=..., headers=...)` to call it. Requests are still limited to the paths and methods in the spec, and credentials are still added by Bionic. This mode sends JSON bodies only, so operations that take form or multipart bodies need the default mode.
+
 ## Validate and maintain
 
 Validate the document as OpenAPI 3.x before uploading. Confirm that every operation has an `operationId`, request parameters and JSON bodies are described accurately, and the server URL is correct for your environment. Keep the source specification under version control and update it when the API changes.

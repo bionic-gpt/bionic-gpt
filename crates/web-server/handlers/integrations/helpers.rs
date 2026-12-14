@@ -99,6 +99,22 @@ paths:
     }
 
     #[test]
+    fn test_parse_openapi_spec_json_value_keeps_bionic_functions_extension() {
+        let spec_json = json!({
+            "openapi": "3.0.0",
+            "info": {"title": "Test API", "version": "1.0", "x-bionic-functions": "request"},
+            "paths": {"/users": {"get": {"operationId": "listUsers"}}}
+        })
+        .to_string();
+
+        let result = parse_openapi_spec_json_value(&spec_json).unwrap();
+        assert_eq!(result["info"]["x-bionic-functions"], "request");
+        assert!(tool_runtime::BionicOpenAPI::new(&result)
+            .unwrap()
+            .request_functions_only());
+    }
+
+    #[test]
     fn test_parse_openapi_spec_invalid_text() {
         let result = parse_openapi_spec("not: [valid");
         assert!(result.is_err());

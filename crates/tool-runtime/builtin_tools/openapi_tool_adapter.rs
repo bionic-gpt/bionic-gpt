@@ -527,7 +527,7 @@ pub(crate) fn flatten_form_fields(value: &Value) -> Vec<(String, String)> {
     fields
 }
 
-fn append_query_parameters(url: &mut Url, query_params: &Value) {
+pub(crate) fn append_query_parameters(url: &mut Url, query_params: &Value) {
     let Some(parameters) = query_params.as_object() else {
         return;
     };
@@ -570,7 +570,7 @@ fn query_parameter_value(value: &Value) -> Option<String> {
     }
 }
 
-fn error_response_details(body: &[u8]) -> Value {
+pub(crate) fn error_response_details(body: &[u8]) -> Value {
     serde_json::from_slice(body)
         .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(body).to_string()))
 }
@@ -586,7 +586,7 @@ fn bionic_file_values(value: &Value) -> Option<Vec<&Value>> {
         .then(|| values.iter().collect())
 }
 
-fn parse_http_response(response: HttpResponse) -> Result<Value, Value> {
+pub(crate) fn parse_http_response(response: HttpResponse) -> Result<Value, Value> {
     let content_type = response.content_type.unwrap_or_default();
     if content_type.starts_with("application/json") {
         return serde_json::from_slice(&response.body)
