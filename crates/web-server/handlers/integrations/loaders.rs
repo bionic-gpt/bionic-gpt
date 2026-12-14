@@ -117,7 +117,15 @@ pub async fn view_loader(
     ) = if let Some(definition) = &integration.definition {
         match BionicOpenAPI::new(definition) {
             Ok(openapi_helper) => {
-                let integration_tools = openapi_helper.create_tool_definitions();
+                let mut integration_tools = openapi_helper.create_tool_definitions();
+                // In request mode the model gets three functions, not one per operation.
+                if openapi_helper.request_functions_only() {
+                    integration_tools.tool_definitions =
+                        tool_runtime::request_mode_tool_definitions(
+                            &integration.name,
+                            integration_tools.tool_definitions.len(),
+                        );
+                }
 
                 // Fetch connections based on security type
                 let api_key_connections = if openapi_helper.has_api_key_security() {

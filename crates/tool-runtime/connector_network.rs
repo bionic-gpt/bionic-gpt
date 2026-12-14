@@ -1007,7 +1007,7 @@ fn unique_slug(value: &str, used: &mut HashSet<String>) -> String {
     candidate
 }
 
-fn slugify(value: &str) -> String {
+pub(crate) fn slugify(value: &str) -> String {
     let mut slug = String::new();
     let mut separator = false;
     for character in value.chars().flat_map(char::to_lowercase) {

@@ -2,7 +2,8 @@ use crate::builtin_tools::openapi_tool_adapter::{
     append_query_parameters, error_response_details, parse_http_response, HttpClient,
     HttpRequestBody, HttpResponse as ToolHttpResponse,
 };
-use crate::connector_network::path_matches;
+use crate::connector_network::{path_matches, slugify};
+use crate::types::ToolDefinition;
 use crate::{BionicOpenAPI, ToolDyn, ToolError};
 use async_trait::async_trait;
 use base64::Engine;
@@ -900,6 +901,58 @@ fn named_schema_markdown(connector: &ConnectorInfo, requested: &str) -> Option<S
         }
     }
     Some(markdown)
+}
+
+/// What the integration page lists for a connector in request mode: the three
+/// functions the model actually gets, instead of every operation.
+pub fn request_mode_tool_definitions(
+    integration_name: &str,
+    operation_count: usize,
+) -> Vec<ToolDefinition> {
+    let slug = slugify(integration_name);
+    let string = |description: &str| json!({"type": "string", "description": description});
+    vec![
+        ToolDefinition {
+            name: discovery_function_name(&slug, "find"),
+            description: format!(
+                "Search the {operation_count} operations of this API by keyword. Returns one line per operation: METHOD /path and a summary."
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": string("Words that must all match the path, operationId, tag or description"),
+                    "limit": {"type": "integer", "description": format!("Most lines to return (default {FIND_DEFAULT_LIMIT}, max {FIND_MAX_LIMIT})")},
+                },
+                "required": ["query"],
+            }),
+        },
+        ToolDefinition {
+            name: discovery_function_name(&slug, "describe"),
+            description: "Show one operation's path, query and header parameters and JSON body, or expand a named type.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"function": string("\"METHOD /path\", an operationId, or a type name")},
+                "required": ["function"],
+            }),
+        },
+        ToolDefinition {
+            name: discovery_function_name(&slug, "request"),
+            description: format!(
+                "Call any of the {operation_count} operations. Only the spec's paths and methods are allowed; credentials are added by Bionic."
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "method": string("GET, POST, PUT, PATCH, DELETE or HEAD"),
+                    "path": string("The operation path with its parameters filled in, for example /tickets/5"),
+                    "query": {"type": "object", "description": "Query parameters"},
+                    "body": {"description": "JSON request body"},
+                    "headers": {"type": "object", "description": "Extra headers"},
+                },
+                "required": ["method", "path"],
+            }),
+        },
+    ]
 }
 
 pub(crate) fn build_python_functions(
@@ -3176,5 +3229,27 @@ mod tests {
         );
         let upload = describe("POST /tickets/1/upload");
         assert!(upload.contains("non-JSON body"), "{upload}");
+    }
+
+    #[test]
+    fn request_mode_page_lists_the_three_functions() {
+        let definitions = request_mode_tool_definitions("ConnectWise PSA", 3132);
+        let names = definitions
+            .iter()
+            .map(|definition| definition.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec![
+                "connectwise_psa_find",
+                "connectwise_psa_describe",
+                "connectwise_psa_request"
+            ]
+        );
+        assert!(definitions[2].description.contains("3132 operations"));
+        assert_eq!(
+            definitions[2].parameters["required"],
+            json!(["method", "path"])
+        );
     }
 }
