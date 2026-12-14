@@ -44,30 +44,72 @@ export function fileUpload() {
     fileInput.click();
   });
 
+  function addFiles(files: File[]) {
+    const availableSlots = Math.max(0, MAX_FILES - selectedFiles.size);
+    if (files.length > availableSlots) {
+      alert(`You can only upload up to ${MAX_FILES} files.`);
+    }
+    files.slice(0, availableSlots).forEach(file => {
+      const key = `${file.name}-${file.lastModified}`;
+      if (!selectedFiles.has(key)) {
+        selectedFiles.set(key, file);
+        addFileToList(key, file);
+      }
+    });
+
+    if (selectedFiles.size > 0) {
+      fileListContainer.classList.remove('hidden');
+    }
+  }
+
+  const accepting = () => !(attachButton as HTMLButtonElement).disabled;
+
   // File selection handler
   fileInput.addEventListener('change', () => {
     if (fileInput.files && fileInput.files.length > 0) {
-      const availableSlots = Math.max(0, MAX_FILES - selectedFiles.size);
-      const files = Array.from(fileInput.files);
-      if (files.length > availableSlots) {
-        alert(`You can only upload up to ${MAX_FILES} files.`);
-      }
-      files.slice(0, availableSlots).forEach(file => {
-        const key = `${file.name}-${file.lastModified}`;
-        if (!selectedFiles.has(key)) {
-          selectedFiles.set(key, file);
-          addFileToList(key, file);
-        }
-      });
-      
-      // Show the file list container if we have files
-      if (selectedFiles.size > 0) {
-        fileListContainer.classList.remove('hidden');
-      }
-      
-      // Reset the file input
+      addFiles(Array.from(fileInput.files));
       fileInput.value = '';
     }
+  });
+
+  // Drag and drop onto the prompt card
+  const dropZone = form.closest('.card') ?? form;
+  const highlight = ['border-dashed', 'border-primary'];
+  const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes('Files');
+
+  ['dragenter', 'dragover'].forEach(type => {
+    dropZone.addEventListener(type, (e) => {
+      const event = e as DragEvent;
+      if (!hasFiles(event) || !accepting()) return;
+      event.preventDefault();
+      dropZone.classList.add(...highlight);
+    });
+  });
+  dropZone.addEventListener('dragleave', (e) => {
+    // Ignore leaving one child element for another inside the card
+    if (!dropZone.contains((e as DragEvent).relatedTarget as Node | null)) {
+      dropZone.classList.remove(...highlight);
+    }
+  });
+  dropZone.addEventListener('drop', (e) => {
+    const event = e as DragEvent;
+    dropZone.classList.remove(...highlight);
+    if (!hasFiles(event) || !accepting()) return;
+    event.preventDefault();
+    addFiles(Array.from(event.dataTransfer!.files));
+  });
+
+  // Paste files (e.g. screenshots) into the prompt; text pastes are left alone
+  textarea.addEventListener('paste', (e) => {
+    const files = Array.from(e.clipboardData?.files ?? []);
+    if (files.length === 0 || !accepting()) return;
+    e.preventDefault();
+    const stamp = Date.now();
+    addFiles(files.map((file, i) => {
+      // Browsers name every clipboard image "image.png"
+      const ext = file.type.split('/')[1] || 'bin';
+      return new File([file], `pasted-${stamp}-${i}.${ext}`, { type: file.type, lastModified: stamp });
+    }));
   });
 
   // Add a file to the list
