@@ -12,7 +12,7 @@ use sandbox::{
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Component, Path};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1138,13 +1138,18 @@ async fn materialize_file_parameters(
 }
 
 fn allowed_file_path(path: &str) -> bool {
-    [
+    let under_allowed_folder = [
         "/home/user/attachments/",
         "/home/user/work/",
         "/home/user/output/",
     ]
     .iter()
-    .any(|prefix| path.starts_with(prefix))
+    .any(|prefix| path.starts_with(prefix));
+    // A prefix check alone lets "/home/user/work/../skills/..." through.
+    under_allowed_folder
+        && !Path::new(path)
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
 }
 
 async fn persist_binary_response(
@@ -1528,6 +1533,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(arguments, json!({}));
+    }
+
+    #[tokio::test]
+    async fn file_parameters_reject_paths_that_leave_the_allowed_folders() {
+        let fs = InMemoryFs::new();
+        fs.mkdir(Path::new("/home/user/skills"), true)
+            .await
+            .unwrap();
+        fs.write_file(Path::new("/home/user/skills/secret.md"), b"secret")
+            .await
+            .unwrap();
+        let (_, mappings) = expose_file_parameters(json!({
+            "type":"object",
+            "properties":{"file":{"type":"string","format":"binary"}}
+        }));
+        let mut arguments = json!({"file_path": "/home/user/work/../skills/secret.md"});
+        assert!(materialize_file_parameters(&mut arguments, &mappings, &fs)
+            .await
+            .is_err());
     }
 
     #[test]
