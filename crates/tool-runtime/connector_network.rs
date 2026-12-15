@@ -12,6 +12,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 
+/// Sent unless the request sets its own. Some APIs, such as GitHub's, reject
+/// requests without a User-Agent, and reqwest sends none by default.
+pub(crate) const CONNECTOR_USER_AGENT: &str = "BionicGPT";
 const CONNECTOR_SUFFIX: &str = ".connectors.invalid";
 const DATASET_SEARCH_HOST: &str = "datasets.internal.invalid";
 const SCHEDULED_TASKS_HOST: &str = "scheduled-tasks.internal.invalid";
@@ -194,6 +197,14 @@ pub async fn connector_prompt_for_conversation(
     )
 }
 
+fn connector_client() -> reqwest::Result<Client> {
+    Client::builder()
+        .user_agent(CONNECTOR_USER_AGENT)
+        .redirect(Policy::none())
+        .no_proxy()
+        .build()
+}
+
 pub(crate) struct RuntimeNetwork {
     client: Client,
     routes: HashMap<String, ConnectorRoute>,
@@ -327,11 +338,7 @@ impl RuntimeNetwork {
             );
         }
 
-        let client = Client::builder()
-            .redirect(Policy::none())
-            .no_proxy()
-            .build()
-            .map_err(|error| error.to_string())?;
+        let client = connector_client().map_err(|error| error.to_string())?;
         let scheduled_context = crate::scheduled_tasks::Context {
             pool: pool.clone(),
             sub: sub.to_string(),
@@ -1027,8 +1034,55 @@ fn slugify(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Serves one request and returns its User-Agent header.
+    pub(crate) async fn user_agent_server() -> (Url, tokio::task::JoinHandle<Option<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let received = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            String::from_utf8(request)
+                .unwrap()
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(": ")?;
+                    name.eq_ignore_ascii_case("user-agent")
+                        .then(|| value.to_string())
+                })
+        });
+        (Url::parse(&url).unwrap(), received)
+    }
+
+    #[tokio::test]
+    async fn connector_client_sends_a_user_agent_unless_the_request_sets_one() {
+        let client = connector_client().unwrap();
+        let (url, received) = user_agent_server().await;
+        client.get(url).send().await.unwrap();
+        assert_eq!(
+            received.await.unwrap().as_deref(),
+            Some(CONNECTOR_USER_AGENT)
+        );
+
+        let (url, received) = user_agent_server().await;
+        client
+            .get(url)
+            .header("User-Agent", "custom")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(received.await.unwrap().as_deref(), Some("custom"));
+    }
 
     #[test]
     fn openapi_paths_match_templated_segments_only() {
