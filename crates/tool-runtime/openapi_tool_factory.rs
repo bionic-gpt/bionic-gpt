@@ -97,6 +97,18 @@ impl BionicOpenAPI {
             .map(|slug| slug.to_string())
     }
 
+    /// `info.x-bionic-functions: request` replaces the per-operation connector
+    /// functions with generic find, describe and request functions.
+    pub fn request_functions_only(&self) -> bool {
+        // oas3 stores extensions without their `x-` prefix.
+        self.spec
+            .info
+            .extensions
+            .get("bionic-functions")
+            .and_then(Value::as_str)
+            == Some("request")
+    }
+
     /// Create tool definitions from the OpenAPI specification
     pub fn create_tool_definitions(&self) -> IntegrationTools {
         let mut tool_definitions: Vec<ToolDefinition> = vec![];

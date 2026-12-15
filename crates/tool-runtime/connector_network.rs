@@ -361,6 +361,9 @@ impl RuntimeNetwork {
             fs.write_file(Path::new(&format!("{dir}/SKILL.md")), skill.as_bytes())
                 .await
                 .map_err(|error| error.to_string())?;
+            if connector.request_document.is_some() {
+                continue;
+            }
             let operations_dir = format!("{dir}/operations");
             fs.mkdir(Path::new(&operations_dir), true)
                 .await
@@ -838,7 +841,7 @@ fn operation_allowed(document: &Value, method: HttpMethod, path: &str) -> bool {
         })
 }
 
-fn path_matches(template: &str, path: &str) -> bool {
+pub(crate) fn path_matches(template: &str, path: &str) -> bool {
     let template = template.trim_matches('/').split('/').collect::<Vec<_>>();
     let path = path.trim_matches('/').split('/').collect::<Vec<_>>();
     template.len() == path.len()
@@ -1004,7 +1007,7 @@ fn unique_slug(value: &str, used: &mut HashSet<String>) -> String {
     candidate
 }
 
-fn slugify(value: &str) -> String {
+pub(crate) fn slugify(value: &str) -> String {
     let mut slug = String::new();
     let mut separator = false;
     for character in value.chars().flat_map(char::to_lowercase) {

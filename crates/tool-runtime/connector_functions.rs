@@ -1,6 +1,9 @@
 use crate::builtin_tools::openapi_tool_adapter::{
-    HttpClient, HttpRequestBody, HttpResponse as ToolHttpResponse,
+    append_query_parameters, error_response_details, parse_http_response, HttpClient,
+    HttpRequestBody, HttpResponse as ToolHttpResponse,
 };
+use crate::connector_network::{path_matches, slugify};
+use crate::types::ToolDefinition;
 use crate::{BionicOpenAPI, ToolDyn, ToolError};
 use async_trait::async_trait;
 use base64::Engine;
@@ -64,6 +67,9 @@ pub(crate) struct ConnectorInfo {
     /// `components.schemas`, used to render `$ref`s by name.
     pub schemas: Arc<Value>,
     pub operations: Vec<ConnectorOperation>,
+    /// Set by `info.x-bionic-functions: request`: the normalized document,
+    /// read by describe, in place of one function per operation.
+    pub request_document: Option<Arc<Value>>,
 }
 
 pub(crate) fn catalogue(documents: &[ConnectorDocument]) -> Vec<ConnectorInfo> {
@@ -82,7 +88,7 @@ fn catalogue_normalized(documents: &[ConnectorDocument]) -> Vec<ConnectorInfo> {
     // so an operation of an earlier connector cannot take a later one's.
     let mut used = HashSet::new();
     for document in &documents {
-        for kind in ["find", "describe"] {
+        for kind in ["find", "describe", "request"] {
             used.insert(discovery_function_name(&document.slug, kind));
         }
     }
@@ -142,6 +148,9 @@ fn catalogue_normalized(documents: &[ConnectorDocument]) -> Vec<ConnectorInfo> {
                     .filter(|value| !value.trim().is_empty()),
                 schemas,
                 operations,
+                request_document: openapi
+                    .request_functions_only()
+                    .then(|| Arc::new(document.document.clone())),
             })
         })
         .collect()
@@ -351,13 +360,32 @@ fn truncate_text(value: &str, max_characters: usize) -> String {
     text
 }
 
+/// How the model names an operation: its function, or `METHOD /path` when the
+/// connector only has the generic request function.
+fn operation_label(connector: &ConnectorInfo, operation: &ConnectorOperation) -> String {
+    if connector.request_document.is_some() {
+        format!("{} {}", operation.method, operation.path)
+    } else {
+        operation.function_name.clone()
+    }
+}
+
 pub(crate) fn skill_markdown(connector: &ConnectorInfo) -> String {
     let find = discovery_function_name(&connector.slug, "find");
     let describe = discovery_function_name(&connector.slug, "describe");
-    let mut markdown = format!(
-        "# {}\n\nUse this connector from `run_python`. Its functions are supplied by Bionic at runtime; do not import a module or add credentials. Functions accept keyword arguments or one positional dictionary.\n\nRead an operation file under `/home/user/skills/{}/operations/` when you need its exact arguments.\n\n",
-        connector.name, connector.slug
-    );
+    let request = discovery_function_name(&connector.slug, "request");
+    let request_only = connector.request_document.is_some();
+    let mut markdown = if request_only {
+        format!(
+            "# {}\n\nUse this connector from `run_python` with three functions supplied by Bionic at runtime; do not import a module or add credentials.\n\n- `{find}(\"keyword\")` lists matching operations as `METHOD /path`.\n- `{describe}(\"GET /path\")` shows an operation's query parameters, headers and JSON body.\n- `{request}(\"GET\", \"/path/123\", query={{...}}, body=..., headers={{...}})` calls it. Put path parameters into the path; `query`, `body` and `headers` are optional. It returns the parsed response and raises on an error status.\n\n",
+            connector.name
+        )
+    } else {
+        format!(
+            "# {}\n\nUse this connector from `run_python`. Its functions are supplied by Bionic at runtime; do not import a module or add credentials. Functions accept keyword arguments or one positional dictionary.\n\nRead an operation file under `/home/user/skills/{}/operations/` when you need its exact arguments.\n\n",
+            connector.name, connector.slug
+        )
+    };
     if let Some(description) = &connector.description {
         markdown.push_str(&format!(
             "## About\n\n{}\n\n",
@@ -368,35 +396,56 @@ pub(crate) fn skill_markdown(connector: &ConnectorInfo) -> String {
         .operations
         .iter()
         .map(|operation| {
-            format!(
-                "- `{}` — {} ([details](operations/{}.md))\n",
-                operation.function_name,
-                compact_summary(&operation.description, 180),
-                operation.function_name
-            )
+            let summary = compact_summary(&operation.description, 180);
+            if request_only {
+                format!(
+                    "- `{}` — {summary}\n",
+                    operation_label(connector, operation)
+                )
+            } else {
+                format!(
+                    "- `{}` — {summary} ([details](operations/{}.md))\n",
+                    operation.function_name, operation.function_name
+                )
+            }
         })
         .collect::<String>();
     if list.len() <= SKILL_FULL_LIST_BYTES {
-        markdown.push_str("## Functions\n\n");
-        markdown.push_str(&list);
-        markdown.push_str(&format!(
-            "\nSearch these with `{find}(\"keyword\")`; `{describe}(\"<function>\")` returns a function's arguments.\n"
-        ));
+        if request_only {
+            markdown.push_str("## Operations\n\n");
+            markdown.push_str(&list);
+            markdown.push_str(&format!(
+                "\nRead an operation's parameters with `{describe}(\"METHOD /path\")` before calling it.\n"
+            ));
+        } else {
+            markdown.push_str("## Functions\n\n");
+            markdown.push_str(&list);
+            markdown.push_str(&format!(
+                "\nSearch these with `{find}(\"keyword\")`; `{describe}(\"<function>\")` returns a function's arguments.\n"
+            ));
+        }
         return markdown;
     }
-    // A read-only function makes the safest example.
+    // A read-only operation makes the safest example.
     let example = connector
         .operations
         .iter()
         .find(|operation| operation.method == "GET")
         .or(connector.operations.first())
-        .map(|operation| operation.function_name.as_str())
-        .unwrap_or("<function>");
-    markdown.push_str(&format!(
-        "## Finding functions\n\nThis connector has {} functions, too many to list. Search them, then read the arguments of the one you need:\n\n```python\nprint({find}(\"keyword\"))\nprint({describe}(\"{example}\"))\n```\n\n`{find}` takes `query` (all words must match the function name, path, tag or description) and optional `limit` (default {FIND_DEFAULT_LIMIT}, max {FIND_MAX_LIMIT}). The same details are in `/home/user/skills/{}/operations/<function>.md`.\n\n## Largest groups\n\n",
-        connector.operations.len(),
-        connector.slug
-    ));
+        .map(|operation| operation_label(connector, operation))
+        .unwrap_or_else(|| "<function>".into());
+    if request_only {
+        markdown.push_str(&format!(
+            "## Finding operations\n\nThis connector has {} operations, too many to list. Search them, then read the parameters of the one you need:\n\n```python\nprint({find}(\"keyword\"))\nprint({describe}(\"{example}\"))\n```\n\n`{find}` takes `query` (all words must match the path, operationId, tag or description) and optional `limit` (default {FIND_DEFAULT_LIMIT}, max {FIND_MAX_LIMIT}).\n\n## Largest groups\n\n",
+            connector.operations.len()
+        ));
+    } else {
+        markdown.push_str(&format!(
+            "## Finding functions\n\nThis connector has {} functions, too many to list. Search them, then read the arguments of the one you need:\n\n```python\nprint({find}(\"keyword\"))\nprint({describe}(\"{example}\"))\n```\n\n`{find}` takes `query` (all words must match the function name, path, tag or description) and optional `limit` (default {FIND_DEFAULT_LIMIT}, max {FIND_MAX_LIMIT}). The same details are in `/home/user/skills/{}/operations/<function>.md`.\n\n## Largest groups\n\n",
+            connector.operations.len(),
+            connector.slug
+        ));
+    }
     let mut groups = std::collections::BTreeMap::<String, usize>::new();
     for operation in &connector.operations {
         *groups.entry(operation_group(operation)).or_default() += 1;
@@ -432,6 +481,9 @@ pub(crate) fn operation_markdown(
     connector: &ConnectorInfo,
     operation: &ConnectorOperation,
 ) -> String {
+    if let Some(document) = &connector.request_document {
+        return request_operation_markdown(connector, document, operation);
+    }
     let describe = discovery_function_name(&connector.slug, "describe");
     let mut markdown = format!(
         "# {} — `{}`\n\n{}\n\nOpenAPI operation: `{}` ({} {})\n\n## Arguments\n\n",
@@ -470,6 +522,144 @@ pub(crate) fn operation_markdown(
         "\n## Example\n\n```python\nresult = {}({})\nprint(result)\n```\n",
         operation.function_name,
         example_arguments(&operation.parameters),
+    ));
+    markdown
+}
+
+/// Operation docs for the generic request function. Arguments are grouped by
+/// where they go (path, `query`, `headers`, `body`), which the merged function
+/// parameters do not record, so they are read from the operation itself.
+fn request_operation_markdown(
+    connector: &ConnectorInfo,
+    document: &Value,
+    operation: &ConnectorOperation,
+) -> String {
+    let describe = discovery_function_name(&connector.slug, "describe");
+    let request = discovery_function_name(&connector.slug, "request");
+    let mut markdown = format!(
+        "# {} — `{} {}`\n\n{}\n\nOpenAPI operation: `{}`\n\n",
+        connector.name,
+        operation.method,
+        operation.path,
+        truncate_text(&operation.description, OPERATION_DESCRIPTION_CHARS),
+        operation.operation_id,
+    );
+    let raw = document
+        .get("paths")
+        .and_then(|paths| paths.get(&operation.path))
+        .and_then(|item| item.get(operation.method.to_ascii_lowercase()))
+        .unwrap_or(&Value::Null);
+    let parameters = raw
+        .get("parameters")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut omitted = 0;
+    let mut required_query = Vec::new();
+    for (location, heading) in [
+        ("path", "Path parameters (fill them into the path)"),
+        ("query", "Query parameters (`query=`)"),
+        ("header", "Headers (`headers=`)"),
+    ] {
+        let mut properties = Map::new();
+        let mut required = Vec::new();
+        for parameter in parameters
+            .iter()
+            .filter(|parameter| parameter.get("in").and_then(Value::as_str) == Some(location))
+        {
+            let Some(name) = parameter.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let mut schema = parameter
+                .get("schema")
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "string"}));
+            if let (Some(object), Some(description)) =
+                (schema.as_object_mut(), parameter.get("description"))
+            {
+                object.insert("description".into(), description.clone());
+            }
+            properties.insert(name.into(), schema);
+            if parameter.get("required").and_then(Value::as_bool) == Some(true) {
+                required.push(json!(name));
+                if location == "query" {
+                    required_query.push(name.to_string());
+                }
+            }
+        }
+        if properties.is_empty() {
+            continue;
+        }
+        let schema = json!({"type": "object", "properties": properties, "required": required});
+        let (text, left_out) = render_capped(&connector.schemas, &schema, OPERATION_DOC_BYTES);
+        omitted += left_out;
+        markdown.push_str(&format!("## {heading}\n\n{text}\n"));
+    }
+    let body = raw.get("requestBody").map(|body| {
+        body.get("$ref")
+            .and_then(Value::as_str)
+            .and_then(|reference| reference.strip_prefix("#/components/requestBodies/"))
+            .and_then(|name| document.pointer(&format!("/components/requestBodies/{name}")))
+            .unwrap_or(body)
+    });
+    let mut body_example = "";
+    if let Some(body) = body {
+        let required = body.get("required").and_then(Value::as_bool) == Some(true);
+        match body.pointer("/content/application~1json/schema") {
+            Some(schema) => {
+                let is_array = resolve_schema(&connector.schemas, schema)
+                    .get("type")
+                    .and_then(Value::as_str)
+                    == Some("array");
+                body_example = if is_array { ", body=[...]" } else { ", body={...}" };
+                markdown.push_str(&format!(
+                    "## Body (`body=`, JSON{})\n\n",
+                    if required { ", required" } else { "" }
+                ));
+                let (text, left_out) =
+                    render_capped(&connector.schemas, schema, OPERATION_DOC_BYTES);
+                omitted += left_out;
+                if text.is_empty() {
+                    markdown.push_str(&format!("`body` is {}.\n", schema_label(schema, 0)));
+                } else {
+                    markdown.push_str(&text);
+                }
+                markdown.push('\n');
+            }
+            None => markdown.push_str(&format!(
+                "## Body\n\nThis operation takes a non-JSON body, which `{request}` cannot send.\n\n"
+            )),
+        }
+    }
+    if omitted > 0 {
+        markdown.push_str(&format!(
+            "[{omitted} more optional fields not shown to keep this short]\n\n"
+        ));
+    }
+    if connector
+        .schemas
+        .as_object()
+        .is_some_and(|map| !map.is_empty())
+    {
+        markdown.push_str(&format!(
+            "A type shown by name (for example `Ticket`) can be expanded with `{describe}(\"Ticket\")`.\n\n"
+        ));
+    }
+    let query_example = if required_query.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ", query={{{}}}",
+            required_query
+                .iter()
+                .map(|name| format!("{name:?}: ..."))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    markdown.push_str(&format!(
+        "## Example\n\n```python\nresult = {request}({:?}, {:?}{query_example}{body_example})\nprint(result)\n```\n",
+        operation.method, operation.path,
     ));
     markdown
 }
@@ -713,6 +903,58 @@ fn named_schema_markdown(connector: &ConnectorInfo, requested: &str) -> Option<S
     Some(markdown)
 }
 
+/// What the integration page lists for a connector in request mode: the three
+/// functions the model actually gets, instead of every operation.
+pub fn request_mode_tool_definitions(
+    integration_name: &str,
+    operation_count: usize,
+) -> Vec<ToolDefinition> {
+    let slug = slugify(integration_name);
+    let string = |description: &str| json!({"type": "string", "description": description});
+    vec![
+        ToolDefinition {
+            name: discovery_function_name(&slug, "find"),
+            description: format!(
+                "Search the {operation_count} operations of this API by keyword. Returns one line per operation: METHOD /path and a summary."
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": string("Words that must all match the path, operationId, tag or description"),
+                    "limit": {"type": "integer", "description": format!("Most lines to return (default {FIND_DEFAULT_LIMIT}, max {FIND_MAX_LIMIT})")},
+                },
+                "required": ["query"],
+            }),
+        },
+        ToolDefinition {
+            name: discovery_function_name(&slug, "describe"),
+            description: "Show one operation's path, query and header parameters and JSON body, or expand a named type.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"function": string("\"METHOD /path\", an operationId, or a type name")},
+                "required": ["function"],
+            }),
+        },
+        ToolDefinition {
+            name: discovery_function_name(&slug, "request"),
+            description: format!(
+                "Call any of the {operation_count} operations. Only the spec's paths and methods are allowed; credentials are added by Bionic."
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "method": string("GET, POST, PUT, PATCH, DELETE or HEAD"),
+                    "path": string("The operation path with its parameters filled in, for example /tickets/5"),
+                    "query": {"type": "object", "description": "Query parameters"},
+                    "body": {"description": "JSON request body"},
+                    "headers": {"type": "object", "description": "Extra headers"},
+                },
+                "required": ["method", "path"],
+            }),
+        },
+    ]
+}
+
 pub(crate) fn build_python_functions(
     documents: &[ConnectorDocument],
     network: Arc<dyn SandboxNetwork>,
@@ -730,15 +972,7 @@ pub(crate) fn build_python_functions(
         let Ok(openapi) = BionicOpenAPI::new(&document.document) else {
             continue;
         };
-        let tools = openapi.create_tools_with_http_client(
-            &format!("https://{}.connectors.invalid", connector.slug),
-            client.clone(),
-        );
-        let mut tools = tools
-            .into_iter()
-            .map(|tool| (tool.name(), tool))
-            .collect::<Vec<_>>();
-        tools.sort_by(|left, right| left.0.cmp(&right.0));
+        let origin = format!("https://{}.connectors.invalid", connector.slug);
         if !connector.operations.is_empty() {
             let shared = Arc::new(connector.clone());
             for kind in [DiscoveryKind::Find, DiscoveryKind::Describe] {
@@ -748,7 +982,23 @@ pub(crate) fn build_python_functions(
                     connector: shared.clone(),
                 }) as Arc<dyn PythonFunction>);
             }
+            if connector.request_document.is_some() {
+                functions.push(Arc::new(ConnectorRequestFunction {
+                    name: discovery_function_name(&connector.slug, "request"),
+                    origin,
+                    client: client.clone(),
+                    filesystem: filesystem.clone(),
+                    output_sequence: AtomicUsize::new(0),
+                }) as Arc<dyn PythonFunction>);
+                continue;
+            }
         }
+        let mut tools = openapi
+            .create_tools_with_http_client(&origin, client.clone())
+            .into_iter()
+            .map(|tool| (tool.name(), tool))
+            .collect::<Vec<_>>();
+        tools.sort_by(|left, right| left.0.cmp(&right.0));
         for operation in &connector.operations {
             let Some((_, tool)) = tools
                 .iter()
@@ -850,9 +1100,15 @@ impl PythonFunction for ConnectorDiscoveryFunction {
                 )))
             }
             DiscoveryKind::Describe => {
-                if let Some(operation) = self.connector.operations.iter().find(|operation| {
-                    operation.function_name == value || operation.operation_id == value
-                }) {
+                let operation = self
+                    .connector
+                    .operations
+                    .iter()
+                    .find(|operation| {
+                        operation.function_name == value || operation.operation_id == value
+                    })
+                    .or_else(|| operation_for_request(&self.connector, value));
+                if let Some(operation) = operation {
                     return Ok(Value::String(operation_markdown(
                         &self.connector,
                         operation,
@@ -869,6 +1125,30 @@ impl PythonFunction for ConnectorDiscoveryFunction {
             }
         }
     }
+}
+
+/// The operation named by `"METHOD /path"` or a bare `/path` (GET preferred).
+/// The path may be a template or have its parameters filled in.
+fn operation_for_request<'a>(
+    connector: &'a ConnectorInfo,
+    value: &str,
+) -> Option<&'a ConnectorOperation> {
+    let value = value.trim();
+    let (method, path) = match value.split_once(char::is_whitespace) {
+        Some((method, path)) => (Some(method), path.trim()),
+        None => (None, value),
+    };
+    if !path.starts_with('/') {
+        return None;
+    }
+    connector
+        .operations
+        .iter()
+        .filter(|operation| {
+            method.is_none_or(|method| operation.method.eq_ignore_ascii_case(method))
+        })
+        .filter(|operation| operation.path == path || path_matches(&operation.path, path))
+        .min_by_key(|operation| (operation.path != path, operation.method != "GET"))
 }
 
 fn find_operations(connector: &ConnectorInfo, query: &str, limit: usize) -> String {
@@ -916,13 +1196,15 @@ fn find_operations(connector: &ConnectorInfo, query: &str, limit: usize) -> Stri
         .iter()
         .take(limit)
         .map(|operation| {
-            format!(
-                "{}  {} {}  {}\n",
-                operation.function_name,
-                operation.method,
-                operation.path,
-                compact_summary(&operation.description, 100)
-            )
+            let summary = compact_summary(&operation.description, 100);
+            if connector.request_document.is_some() {
+                format!("{} {}  {summary}\n", operation.method, operation.path)
+            } else {
+                format!(
+                    "{}  {} {}  {summary}\n",
+                    operation.function_name, operation.method, operation.path
+                )
+            }
         })
         .collect::<String>();
     if matches.len() > limit {
@@ -962,6 +1244,116 @@ impl PythonFunction for ConnectorPythonFunction {
             .await
             .map_err(|error| PythonFunctionError(tool_error(error)))?;
         let value: Value = serde_json::from_str(&result).unwrap_or(Value::String(result));
+        let sequence = self.output_sequence.fetch_add(1, Ordering::Relaxed);
+        persist_binary_response(&self.name, sequence, value, self.filesystem.as_ref()).await
+    }
+}
+
+/// `<slug>_request(method, path, query=None, body=None, headers=None)`: one
+/// generic call for connectors marked `x-bionic-functions: request`. The
+/// runtime network still injects credentials and only allows the spec's paths.
+// ponytail: JSON bodies only; form and multipart operations need per-operation functions.
+struct ConnectorRequestFunction {
+    name: String,
+    origin: String,
+    client: Arc<dyn HttpClient>,
+    filesystem: Arc<dyn FileSystem>,
+    output_sequence: AtomicUsize,
+}
+
+#[async_trait]
+impl PythonFunction for ConnectorRequestFunction {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn call(&self, arguments: PythonCallArguments) -> Result<Value, PythonFunctionError> {
+        let usage = || {
+            PythonFunctionError(format!(
+                "{}(method, path, query=None, body=None, headers=None): {}",
+                self.name, "method and path are required strings"
+            ))
+        };
+        let mut arguments = arguments;
+        if arguments.positional.len() > 2 {
+            return Err(usage());
+        }
+        for (key, value) in ["method", "path"]
+            .iter()
+            .zip(arguments.positional.drain(..))
+        {
+            arguments.keyword.insert((*key).into(), value);
+        }
+        let arguments = merge_arguments(arguments)?;
+        let (Some(method), Some(path)) = (
+            arguments.get("method").and_then(Value::as_str),
+            arguments.get("path").and_then(Value::as_str),
+        ) else {
+            return Err(usage());
+        };
+        let method = match method.to_ascii_uppercase().as_str() {
+            "GET" => Method::GET,
+            "POST" => Method::POST,
+            "PUT" => Method::PUT,
+            "PATCH" => Method::PATCH,
+            "DELETE" => Method::DELETE,
+            "HEAD" => Method::HEAD,
+            _ => {
+                return Err(PythonFunctionError(format!(
+                    "unsupported method {method:?}; use GET, POST, PUT, PATCH, DELETE or HEAD"
+                )))
+            }
+        };
+        if !path.starts_with('/') || path.starts_with("//") || path.contains(['?', '#']) {
+            return Err(PythonFunctionError(format!(
+                "path must start with / and hold no query string (pass query={{...}}): {path:?}"
+            )));
+        }
+        let mut url = Url::parse(&format!("{}{path}", self.origin))
+            .map_err(|error| PythonFunctionError(format!("invalid path {path:?}: {error}")))?;
+        if let Some(query) = arguments.get("query").filter(|query| !query.is_null()) {
+            if !query.is_object() {
+                return Err(PythonFunctionError("query must be a dictionary".into()));
+            }
+            append_query_parameters(&mut url, query);
+        }
+        let headers = match arguments.get("headers") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Object(headers)) => headers
+                .iter()
+                .map(|(name, value)| {
+                    let text = value.as_str().map(str::to_string);
+                    (name.clone(), text.unwrap_or_else(|| value.to_string()))
+                })
+                .collect(),
+            Some(_) => return Err(PythonFunctionError("headers must be a dictionary".into())),
+        };
+        let body = arguments
+            .get("body")
+            .filter(|body| !body.is_null())
+            .cloned()
+            .map(HttpRequestBody::Json);
+        let response = self
+            .client
+            .send(method, url, headers, body)
+            .await
+            .map_err(|error| {
+                PythonFunctionError(
+                    json!({"error": "Failed to make request", "details": error}).to_string(),
+                )
+            })?;
+        if !response.status.is_success() {
+            return Err(PythonFunctionError(
+                json!({
+                    "error": "Request failed",
+                    "status": response.status.to_string(),
+                    "details": error_response_details(&response.body),
+                })
+                .to_string(),
+            ));
+        }
+        let value = parse_http_response(response)
+            .map_err(|error| PythonFunctionError(error.to_string()))?;
         let sequence = self.output_sequence.fetch_add(1, Ordering::Relaxed);
         persist_binary_response(&self.name, sequence, value, self.filesystem.as_ref()).await
     }
@@ -2581,5 +2973,283 @@ mod tests {
                 }}}
             }),
         }
+    }
+
+    fn request_mode_document() -> ConnectorDocument {
+        ConnectorDocument {
+            name: "Desk".into(),
+            slug: "desk".into(),
+            is_builtin: false,
+            document: json!({
+                "openapi":"3.0.0",
+                "info":{"title":"Desk","version":"1","x-bionic-functions":"request"},
+                "servers":[{"url":"https://upstream.example"}],
+                "paths":{
+                    "/tickets":{
+                        "get":{
+                            "operationId":"listTickets",
+                            "summary":"List tickets",
+                            "parameters":[
+                                {"name":"conditions","in":"query","required":true,"schema":{"type":"string"},"description":"Filter"},
+                                {"name":"pageSize","in":"query","schema":{"type":"integer"}},
+                                {"name":"clientId","in":"header","schema":{"type":"string"}}
+                            ],
+                            "responses":{"200":{"description":"ok"}}
+                        },
+                        "post":{
+                            "operationId":"createTicket",
+                            "requestBody":{"content":{"application/json":{"schema":{
+                                "type":"object","required":["summary"],
+                                "properties":{"summary":{"type":"string","description":"One line"}}
+                            }}}},
+                            "responses":{"200":{"description":"ok"}}
+                        }
+                    },
+                    "/tickets/{id}":{
+                        "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer"}}],
+                        "get":{"operationId":"getTicket","responses":{"200":{"description":"ok"}}},
+                        "patch":{
+                            "operationId":"patchTicket",
+                            "requestBody":{"required":true,"content":{"application/json":{"schema":{
+                                "type":"array","items":{"$ref":"#/components/schemas/PatchOperation"}
+                            }}}},
+                            "responses":{"200":{"description":"ok"}}
+                        }
+                    },
+                    "/tickets/{id}/upload":{"post":{
+                        "operationId":"uploadTicketFile",
+                        "requestBody":{"content":{"multipart/form-data":{"schema":{
+                            "type":"object","properties":{"file":{"type":"string","format":"binary"}}
+                        }}}},
+                        "responses":{"200":{"description":"ok"}}
+                    }}
+                },
+                "components":{"schemas":{"PatchOperation":{
+                    "type":"object","properties":{"op":{"type":"string"},"path":{"type":"string"}}
+                }}}
+            }),
+        }
+    }
+
+    struct StatusNetwork(u16);
+
+    #[async_trait]
+    impl SandboxNetwork for StatusNetwork {
+        async fn request(
+            &self,
+            _request: HttpRequest,
+        ) -> Result<sandbox::HttpResponse, sandbox::NetworkError> {
+            Ok(sandbox::HttpResponse {
+                status: self.0,
+                headers: vec![HttpHeader {
+                    name: "Content-Type".into(),
+                    value: "application/json".into(),
+                }],
+                body: br#"{"message":"conditions is not valid"}"#.to_vec(),
+            })
+        }
+    }
+
+    fn request_function(
+        network: Arc<dyn SandboxNetwork>,
+    ) -> (Vec<Arc<dyn PythonFunction>>, Arc<dyn PythonFunction>) {
+        let functions = build_python_functions(
+            &[request_mode_document()],
+            network,
+            Arc::new(InMemoryFs::new()),
+        );
+        let request = functions
+            .iter()
+            .find(|function| function.name() == "desk_request")
+            .unwrap()
+            .clone();
+        (functions, request)
+    }
+
+    fn call_arguments(positional: Vec<Value>, keyword: Value) -> PythonCallArguments {
+        PythonCallArguments {
+            positional,
+            keyword: keyword.as_object().cloned().unwrap_or_default(),
+        }
+    }
+
+    #[test]
+    fn request_mode_replaces_operation_functions() {
+        let (functions, _) = request_function(Arc::new(RecordingNetwork::default()));
+        let names = functions
+            .iter()
+            .map(|function| function.name())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["desk_describe", "desk_find", "desk_request"]);
+        // Without the extension the same document gets one function per operation.
+        let mut plain = request_mode_document();
+        plain.document["info"]
+            .as_object_mut()
+            .unwrap()
+            .remove("x-bionic-functions");
+        let functions = build_python_functions(
+            &[plain],
+            Arc::new(RecordingNetwork::default()),
+            Arc::new(InMemoryFs::new()),
+        );
+        assert!(functions
+            .iter()
+            .any(|function| function.name() == "desk_list_tickets"));
+        assert!(!functions
+            .iter()
+            .any(|function| function.name() == "desk_request"));
+    }
+
+    #[tokio::test]
+    async fn request_function_sends_method_path_query_headers_and_body() {
+        let network = Arc::new(RecordingNetwork::default());
+        let (_, request) = request_function(network.clone());
+        let result = request
+            .call(call_arguments(
+                vec![json!("get"), json!("/tickets")],
+                json!({"query":{"conditions":"id = 1","ids":[1,2]},"headers":{"clientId":"abc"}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(result["records"][0]["Id"], "001");
+        request
+            .call(call_arguments(
+                Vec::new(),
+                json!({"method":"PATCH","path":"/tickets/5","body":[{"op":"replace","path":"/summary","value":"x"}]}),
+            ))
+            .await
+            .unwrap();
+        let requests = network.0.lock().unwrap();
+        assert_eq!(requests[0].method, HttpMethod::Get);
+        assert!(requests[0]
+            .url
+            .starts_with("https://desk.connectors.invalid/tickets?"));
+        assert!(requests[0].url.contains("conditions=id+%3D+1"));
+        assert!(requests[0].url.contains("ids=1&ids=2"));
+        assert!(requests[0]
+            .headers
+            .iter()
+            .any(|header| header.name == "clientId" && header.value == "abc"));
+        assert_eq!(requests[1].method, HttpMethod::Patch);
+        assert_eq!(requests[1].url, "https://desk.connectors.invalid/tickets/5");
+        let body: Value = serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            body,
+            json!([{"op":"replace","path":"/summary","value":"x"}])
+        );
+    }
+
+    #[tokio::test]
+    async fn request_function_rejects_bad_arguments_without_sending() {
+        let network = Arc::new(RecordingNetwork::default());
+        let (_, request) = request_function(network.clone());
+        for (positional, keyword) in [
+            (vec![json!("TRACE"), json!("/tickets")], json!({})),
+            (vec![json!("GET"), json!("tickets")], json!({})),
+            (vec![json!("GET"), json!("/tickets?id=1")], json!({})),
+            (vec![json!("GET"), json!("//evil.example/x")], json!({})),
+            (vec![json!("GET")], json!({})),
+            (
+                vec![json!("GET"), json!("/tickets")],
+                json!({"query":"id=1"}),
+            ),
+        ] {
+            assert!(request
+                .call(call_arguments(positional, keyword))
+                .await
+                .is_err());
+        }
+        assert!(network.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn request_function_reports_error_status_and_details() {
+        let (_, request) = request_function(Arc::new(StatusNetwork(400)));
+        let error = request
+            .call(call_arguments(
+                vec![json!("GET"), json!("/tickets")],
+                json!({}),
+            ))
+            .await
+            .unwrap_err()
+            .0;
+        assert!(error.contains("400"), "{error}");
+        assert!(error.contains("conditions is not valid"), "{error}");
+    }
+
+    #[test]
+    fn request_mode_docs_name_operations_by_method_and_path() {
+        let connectors = catalogue(&[request_mode_document()]);
+        let connector = &connectors[0];
+        let skill = skill_markdown(connector);
+        assert!(skill.contains("desk_request(\"GET\""), "{skill}");
+        assert!(skill.contains("- `GET /tickets` — List tickets"), "{skill}");
+        assert!(!skill.contains("operations/"), "{skill}");
+
+        let found = find_operations(connector, "tickets", 20);
+        assert!(found.starts_with("GET /tickets  List tickets\n"), "{found}");
+        assert!(!found.contains("desk_"), "{found}");
+
+        let describe = |value: &str| {
+            operation_markdown(connector, operation_for_request(connector, value).unwrap())
+        };
+        let list = describe("get /tickets");
+        assert!(list.contains("## Query parameters (`query=`)"), "{list}");
+        assert!(
+            list.contains("- `conditions` (string, required): Filter"),
+            "{list}"
+        );
+        assert!(list.contains("## Headers (`headers=`)"), "{list}");
+        assert!(list.contains("- `clientId` (string)"), "{list}");
+        assert!(
+            list.contains(r#"desk_request("GET", "/tickets", query={"conditions": ...})"#),
+            "{list}"
+        );
+        // A bare path prefers GET; a filled-in path finds its template.
+        assert_eq!(
+            operation_for_request(connector, "/tickets")
+                .unwrap()
+                .operation_id,
+            "listTickets"
+        );
+        let get = describe("GET /tickets/7");
+        assert!(get.contains("## Path parameters"), "{get}");
+        assert!(get.contains("- `id` (integer, required)"), "{get}");
+        let patch = describe("PATCH /tickets/{id}");
+        assert!(
+            patch.contains("## Body (`body=`, JSON, required)"),
+            "{patch}"
+        );
+        assert!(patch.contains("`body` is list[PatchOperation]."), "{patch}");
+        assert!(patch.contains("body=[...]"), "{patch}");
+        let create = describe("POST /tickets");
+        assert!(
+            create.contains("- `summary` (string, required): One line"),
+            "{create}"
+        );
+        let upload = describe("POST /tickets/1/upload");
+        assert!(upload.contains("non-JSON body"), "{upload}");
+    }
+
+    #[test]
+    fn request_mode_page_lists_the_three_functions() {
+        let definitions = request_mode_tool_definitions("ConnectWise PSA", 3132);
+        let names = definitions
+            .iter()
+            .map(|definition| definition.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            vec![
+                "connectwise_psa_find",
+                "connectwise_psa_describe",
+                "connectwise_psa_request"
+            ]
+        );
+        assert!(definitions[2].description.contains("3132 operations"));
+        assert_eq!(
+            definitions[2].parameters["required"],
+            json!(["method", "path"])
+        );
     }
 }

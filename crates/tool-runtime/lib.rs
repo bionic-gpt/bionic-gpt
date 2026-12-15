@@ -33,6 +33,7 @@ pub fn json_error(kind: &str, err: impl ToString) -> serde_json::Value {
 
 // Re-export key types for convenience
 pub use builtin_tools::openapi_tool_adapter::OpenApiTool;
+pub use connector_functions::request_mode_tool_definitions;
 pub use connector_network::{
     connector_prompt_for_conversation, connector_skill_catalogue_for_team, ConnectorSkillCatalogue,
 };
