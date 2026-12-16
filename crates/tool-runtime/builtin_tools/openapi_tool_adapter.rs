@@ -60,7 +60,10 @@ static DEFAULT_HTTP_CLIENT: OnceLock<Arc<dyn HttpClient>> = OnceLock::new();
 impl ReqwestHttpClient {
     fn new() -> Self {
         Self {
-            client: Client::new(),
+            client: Client::builder()
+                .user_agent(crate::connector_network::CONNECTOR_USER_AGENT)
+                .build()
+                .expect("default HTTP client"),
         }
     }
 }
@@ -769,6 +772,19 @@ mod tests {
     use serde_json::json;
     use std::collections::VecDeque;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn default_http_client_sends_a_user_agent() {
+        let (url, received) = crate::connector_network::tests::user_agent_server().await;
+        ReqwestHttpClient::new()
+            .send(Method::GET, url, Vec::new(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            received.await.unwrap().as_deref(),
+            Some(crate::connector_network::CONNECTOR_USER_AGENT)
+        );
+    }
 
     #[test]
     fn preserves_binary_responses_as_base64_metadata() {
