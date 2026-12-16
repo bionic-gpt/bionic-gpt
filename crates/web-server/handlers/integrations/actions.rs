@@ -10,6 +10,28 @@ use web_pages::string_to_visibility;
 
 use super::helpers::parse_openapi_spec;
 
+/// When the form names an APIs catalog entry, its spec replaces the posted
+/// text and the entry id is returned to be stored as the link. Only entries the
+/// select page offers (active, Application, not system) can be linked.
+async fn use_catalog_spec(
+    transaction: &db::Transaction<'_>,
+    form: &mut IntegrationForm,
+) -> Result<Option<i32>, CustomError> {
+    let Ok(id) = form.openapi_spec_id.trim().parse::<i32>() else {
+        return Ok(None);
+    };
+    let spec = queries::openapi_specs::by_id()
+        .bind(transaction, &id)
+        .one()
+        .await?;
+    if !spec.is_active || spec.is_system || spec.category != db::OpenapiSpecCategory::Application {
+        return Err(CustomError::Authorization);
+    }
+    form.openapi_spec = serde_json::to_string(&spec.spec)
+        .map_err(|error| CustomError::FaultySetup(error.to_string()))?;
+    Ok(Some(id))
+}
+
 pub async fn delete_action(
     Delete { id, team_id }: Delete,
     current_user: Jwt,
@@ -55,6 +77,7 @@ pub async fn edit_action(
     }
 
     let integration_type = db::IntegrationType::OpenAPI;
+    let openapi_spec_id = use_catalog_spec(&transaction, &mut integration_form).await?;
 
     // Parse the OpenAPI specification from the provided JSON
     let (definition, integration_name) = match parse_openapi_spec(&integration_form.openapi_spec) {
@@ -92,6 +115,7 @@ pub async fn edit_action(
                     &definition, // definition
                     &integration_type,
                     &visibility,
+                    &openapi_spec_id,
                     &id,
                     &team_id_num,
                 )
@@ -131,6 +155,7 @@ pub async fn new_action(
     }
 
     let integration_type = db::IntegrationType::OpenAPI;
+    let openapi_spec_id = use_catalog_spec(&transaction, &mut integration_form).await?;
 
     // Parse the OpenAPI specification from the provided JSON
     let (definition, integration_name) = match parse_openapi_spec(&integration_form.openapi_spec) {
@@ -169,6 +194,7 @@ pub async fn new_action(
                     &definition, // definition
                     &integration_type,
                     &visibility,
+                    &openapi_spec_id,
                 )
                 .one()
                 .await?;
@@ -186,5 +212,26 @@ pub async fn new_action(
             "Problem with Integration Validation",
         )
         .into_response()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The bodies the select page and the edit page actually post.
+    #[test]
+    fn integration_forms_deserialize_with_and_without_spec_text() {
+        let select: IntegrationForm =
+            serde_urlencoded::from_str("visibility=Private&openapi_spec_id=3").unwrap();
+        assert_eq!(select.openapi_spec_id, "3");
+        assert!(select.openapi_spec.is_empty());
+
+        let edit: IntegrationForm =
+            serde_urlencoded::from_str("id=5&openapi_spec_id=&openapi_spec=%7B%7D&visibility=Team")
+                .unwrap();
+        assert_eq!(edit.id, Some(5));
+        assert_eq!(edit.openapi_spec, "{}");
+        assert!(edit.openapi_spec_id.is_empty());
     }
 }

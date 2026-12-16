@@ -10,11 +10,20 @@ use validator::Validate;
 #[derive(Deserialize, Validate, Default, Debug)]
 pub struct IntegrationForm {
     pub id: Option<i32>,
+    /// Absent when the select page posts only a catalog id; the server then
+    /// fills it from the catalog before validating.
+    #[serde(default)]
     #[validate(length(min = 1, message = "OpenAPI specification is required"))]
     pub openapi_spec: String,
     pub visibility: String,
+    /// APIs catalog entry id to keep this integration in sync with, or empty.
+    #[serde(default)]
+    pub openapi_spec_id: String,
     #[serde(skip)]
     pub error: Option<String>,
+    /// (id, title) of the catalog entries that can be linked.
+    #[serde(skip)]
+    pub catalog_specs: Vec<(i32, String)>,
 }
 
 pub fn page(team_id: String, rbac: Rbac, integration: IntegrationForm, locale: &str) -> String {
@@ -60,6 +69,11 @@ pub fn page(team_id: String, rbac: Rbac, integration: IntegrationForm, locale: &
                                 class: "alert alert-error",
                                 "{error}"
                             }
+                        }
+
+                        CatalogSync {
+                            catalog_specs: integration.catalog_specs.clone(),
+                            selected: integration.openapi_spec_id.clone(),
                         }
 
                         div {
@@ -131,4 +145,63 @@ pub fn page(team_id: String, rbac: Rbac, integration: IntegrationForm, locale: &
     };
 
     crate::render(page)
+}
+
+/// Links the integration to an APIs catalog entry; hidden when there is none.
+#[component]
+fn CatalogSync(catalog_specs: Vec<(i32, String)>, selected: String) -> Element {
+    if catalog_specs.is_empty() {
+        return rsx!();
+    }
+    rsx! {
+        div {
+            class: "mt-4 flex flex-col",
+            Fieldset {
+                legend: "Keep in sync with APIs catalog",
+                help_text: "When an entry is selected its spec is used, the text below is ignored, and an admin update of the entry replaces this integration's spec. Users' credentials are kept.",
+                Select {
+                    name: "openapi_spec_id",
+                    value: "{selected}",
+                    SelectOption {
+                        value: "",
+                        selected_value: "{selected}",
+                        "None: use the spec below"
+                    }
+                    for (id, title) in catalog_specs {
+                        SelectOption {
+                            value: "{id}",
+                            selected_value: "{selected}",
+                            "{title}"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(catalog_specs: Vec<(i32, String)>, selected: &str) -> String {
+        dioxus_ssr::render_element(rsx!(CatalogSync {
+            catalog_specs,
+            selected: selected.to_string(),
+        }))
+    }
+
+    #[test]
+    fn catalog_sync_select_lists_entries_and_marks_the_link() {
+        let html = form(vec![(7, "Tickets".into()), (9, "Billing".into())], "9");
+        assert!(html.contains("Keep in sync with APIs catalog"), "{html}");
+        assert!(html.contains(r#"name="openapi_spec_id""#), "{html}");
+        assert!(html.contains(r#"value="7""#), "{html}");
+        assert!(html.contains(r#"value="9" selected"#), "{html}");
+    }
+
+    #[test]
+    fn catalog_sync_select_is_hidden_without_entries() {
+        assert!(!form(Vec::new(), "").contains("openapi_spec_id"));
+    }
 }

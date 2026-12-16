@@ -623,17 +623,28 @@ pub async fn action_upsert(
             .await?;
     }
 
+    // Team integrations linked to this entry take the new spec. Their
+    // credentials are in the connection tables and stay as they are.
+    let synced = if form.id.is_some() {
+        queries::integrations::sync_from_spec()
+            .bind(&transaction, &spec_json, &spec_id)
+            .await?
+    } else {
+        0
+    };
+
     transaction.commit().await?;
 
-    let message = if form.id.is_some() {
-        "OpenAPI spec updated"
-    } else {
-        "OpenAPI spec created"
+    let message = match (form.id.is_some(), synced) {
+        (false, _) => "OpenAPI spec created".to_string(),
+        (true, 0) => "OpenAPI spec updated".to_string(),
+        (true, 1) => "OpenAPI spec updated, 1 team integration synced".to_string(),
+        (true, count) => format!("OpenAPI spec updated, {count} team integrations synced"),
     };
 
     Ok(crate::layout::redirect_and_snackbar(
         &web_pages::routes::openapi_specs::Index { team_id }.to_string(),
-        message,
+        &message,
     )
     .into_response())
 }
