@@ -46,7 +46,7 @@ jobs:
           cp SUMMARY.md out/summary.md || true
       - name: Sticky PR Comment
         if: github.event_name == 'pull_request' && hashFiles('out/summary.md') != ''
-        uses: marocchino/sticky-pull-request-comment@v3
+        uses: marocchino/sticky-pull-request-comment@v4
         with:
           header: "Dagger CI Summary"
           path: out/summary.md
