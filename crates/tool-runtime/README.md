@@ -42,6 +42,11 @@ headers, injects credentials outside the sandbox, refreshes OAuth tokens on a
 401, and bounds the response. Anonymous public HTTP is a separate route with no
 credentials and SSRF checks.
 
+Binary responses are saved under `/home/user/output/<function>/`. Documents
+(PDF, Office, OpenDocument, RTF, EPUB) also go through the doc-engine, and their
+text is written beside them as `output.md` and returned as `text_path`. If
+extraction fails the download still succeeds, with a `text_error` in the result.
+
 OpenAPI parsing and request-building code also remains useful for MCP
 compatibility, validation, and metadata extraction.
 
@@ -49,6 +54,7 @@ compatibility, validation, and metadata extraction.
 
 - `connector_network.rs`: mediated connector, public HTTP, and internal dataset
   routes.
+- `document_extraction.rs`: doc-engine client shared with chat uploads.
 - `lazy_fs.rs`: lazy content and mutation journal over Bashkit's filesystem.
 - `sandbox_io.rs`: application filesystem adapter to the neutral sandbox trait.
 - `builtin_tools/bashkit.rs`: conversation filesystem construction and output

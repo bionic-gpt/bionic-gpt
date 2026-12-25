@@ -6,6 +6,7 @@
 pub mod builtin_tools;
 mod connector_functions;
 mod connector_network;
+pub mod document_extraction;
 mod lazy_fs;
 pub mod mcp_client;
 pub mod openapi_tool_factory;
