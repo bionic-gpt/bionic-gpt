@@ -1,7 +1,7 @@
 use crate::builtin_tools::openapi_tool_adapter::{
     HttpClient, HttpRequestBody, HttpResponse as ToolHttpResponse,
 };
-use crate::{BionicOpenAPI, ToolDyn, ToolError};
+use crate::{document_extraction, BionicOpenAPI, ToolDyn, ToolError};
 use async_trait::async_trait;
 use base64::Engine;
 use bashkit::FileSystem;
@@ -15,10 +15,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_BYTES: u64 = 20 * 1024 * 1024;
+/// Total time one `run_python` call may spend extracting text. The whole call is
+/// limited to 30 seconds, so extraction must leave room for the downloads.
+const EXTRACTION_BUDGET: Duration = Duration::from_secs(10);
 /// Largest function list written inline in `SKILL.md`; bigger connectors get a
 /// grouped overview and are searched with the discovery functions instead.
 const SKILL_FULL_LIST_BYTES: usize = 6 * 1024;
@@ -725,6 +728,10 @@ pub(crate) fn build_python_functions(
     let documents = documents.as_slice();
     let catalogue = catalogue_normalized(documents);
     let client: Arc<dyn HttpClient> = Arc::new(MediatedHttpClient { network });
+    let extractor = Arc::new(DocumentExtractor::new(
+        document_extraction::endpoint(),
+        EXTRACTION_BUDGET,
+    ));
     let mut functions = Vec::new();
     for (document, connector) in documents_for_catalogue(documents, &catalogue) {
         let Ok(openapi) = BionicOpenAPI::new(&document.document) else {
@@ -763,6 +770,7 @@ pub(crate) fn build_python_functions(
                 file_parameters,
                 filesystem: filesystem.clone(),
                 output_sequence: AtomicUsize::new(0),
+                extractor: extractor.clone(),
             }) as Arc<dyn PythonFunction>);
         }
     }
@@ -940,6 +948,7 @@ struct ConnectorPythonFunction {
     file_parameters: Vec<FileParameterMapping>,
     filesystem: Arc<dyn FileSystem>,
     output_sequence: AtomicUsize,
+    extractor: Arc<DocumentExtractor>,
 }
 
 #[async_trait]
@@ -963,7 +972,14 @@ impl PythonFunction for ConnectorPythonFunction {
             .map_err(|error| PythonFunctionError(tool_error(error)))?;
         let value: Value = serde_json::from_str(&result).unwrap_or(Value::String(result));
         let sequence = self.output_sequence.fetch_add(1, Ordering::Relaxed);
-        persist_binary_response(&self.name, sequence, value, self.filesystem.as_ref()).await
+        persist_binary_response(
+            &self.name,
+            sequence,
+            value,
+            self.filesystem.as_ref(),
+            &self.extractor,
+        )
+        .await
     }
 }
 
@@ -1152,11 +1168,68 @@ fn allowed_file_path(path: &str) -> bool {
             .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
 }
 
+/// Extracts text from downloaded documents, within a time budget shared by all
+/// the connector functions of one `run_python` call.
+struct DocumentExtractor {
+    endpoint: String,
+    remaining: tokio::sync::Mutex<Duration>,
+}
+
+impl DocumentExtractor {
+    fn new(endpoint: String, budget: Duration) -> Self {
+        Self {
+            endpoint,
+            remaining: tokio::sync::Mutex::new(budget),
+        }
+    }
+
+    /// The document's text, or why there is none, worded for the model.
+    async fn extract(&self, bytes: &[u8], file_name: &str) -> Result<String, &'static str> {
+        let mut remaining = self.remaining.lock().await;
+        if remaining.is_zero() {
+            return Err("text extraction skipped: this run has used its extraction time");
+        }
+        let started = Instant::now();
+        let result =
+            document_extraction::extract_text(&self.endpoint, bytes, file_name, Some(*remaining))
+                .await;
+        *remaining = remaining.saturating_sub(started.elapsed());
+        match result {
+            Ok(Some(text)) => Ok(text),
+            Ok(None) => Err("no text could be extracted from this document"),
+            Err(error) => {
+                tracing::error!("Text extraction failed for connector file {file_name}: {error}");
+                Err("text extraction was unavailable for this document")
+            }
+        }
+    }
+}
+
+/// The file extension for a document type the doc-engine can read.
+fn document_extension(content_type: &str) -> Option<&'static str> {
+    let media_type = content_type.split(';').next().unwrap_or_default().trim();
+    Some(match media_type.to_ascii_lowercase().as_str() {
+        "application/pdf" => "pdf",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "application/msword" => "doc",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.ms-powerpoint" => "ppt",
+        "application/vnd.oasis.opendocument.text" => "odt",
+        "application/vnd.oasis.opendocument.spreadsheet" => "ods",
+        "application/rtf" => "rtf",
+        "application/epub+zip" => "epub",
+        _ => return None,
+    })
+}
+
 async fn persist_binary_response(
     function_name: &str,
     sequence: usize,
     mut value: Value,
     filesystem: &dyn FileSystem,
+    extractor: &DocumentExtractor,
 ) -> Result<Value, PythonFunctionError> {
     if value.get("__bionic_binary") != Some(&Value::Bool(true)) {
         return Ok(value);
@@ -1172,18 +1245,17 @@ async fn persist_binary_response(
         .get("content_type")
         .and_then(Value::as_str)
         .unwrap_or("application/octet-stream");
-    let extension = if content_type == "application/pdf" {
-        "pdf"
-    } else {
-        "bin"
-    };
+    let document_extension = document_extension(content_type);
+    let extension = document_extension.unwrap_or("bin");
     let directory = format!("/home/user/output/{function_name}");
-    let filename = if sequence == 0 {
-        format!("output.{extension}")
+    let stem = if sequence == 0 {
+        "output".to_string()
     } else {
-        format!("output-{}.{extension}", sequence + 1)
+        format!("output-{}", sequence + 1)
     };
+    let filename = format!("{stem}.{extension}");
     let path = format!("{directory}/{filename}");
+    let text_path = format!("{directory}/{stem}.md");
     filesystem
         .mkdir(Path::new(&directory), true)
         .await
@@ -1192,10 +1264,41 @@ async fn persist_binary_response(
         .write_file(Path::new(&path), &bytes)
         .await
         .map_err(|error| PythonFunctionError(error.to_string()))?;
+    // Names repeat between runs: text left by an earlier download must not sit
+    // beside this file if its own extraction fails.
+    if filesystem
+        .exists(Path::new(&text_path))
+        .await
+        .map_err(|error| PythonFunctionError(error.to_string()))?
+    {
+        filesystem
+            .remove(Path::new(&text_path), false)
+            .await
+            .map_err(|error| PythonFunctionError(error.to_string()))?;
+    }
+    let text = match document_extension {
+        Some(_) => Some(extractor.extract(&bytes, &filename).await),
+        None => None,
+    };
+    if let Some(Ok(text)) = &text {
+        filesystem
+            .write_file(Path::new(&text_path), text.as_bytes())
+            .await
+            .map_err(|error| PythonFunctionError(error.to_string()))?;
+    }
     if let Some(object) = value.as_object_mut() {
         object.remove("content_base64");
         object.insert("path".into(), Value::String(path));
         object.insert("size".into(), json!(bytes.len()));
+        match text {
+            Some(Ok(_)) => {
+                object.insert("text_path".into(), Value::String(text_path));
+            }
+            Some(Err(reason)) => {
+                object.insert("text_error".into(), json!(reason));
+            }
+            None => {}
+        }
     }
     Ok(value)
 }
@@ -2053,6 +2156,136 @@ mod tests {
             .exists(Path::new("/home/user/work"))
             .await
             .unwrap());
+    }
+
+    /// Answers every request with `body`, and records the raw requests.
+    async fn doc_engine(body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let received = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut buffer = [0; 4096];
+                // The multipart body ends with its closing boundary.
+                while !request.ends_with(b"--\r\n") {
+                    match stream.read(&mut buffer).await {
+                        Ok(read) if read > 0 => request.extend_from_slice(&buffer[..read]),
+                        _ => break,
+                    }
+                }
+                received
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&request).into_owned());
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (endpoint, requests)
+    }
+
+    async fn save(
+        filesystem: &InMemoryFs,
+        extractor: &DocumentExtractor,
+        sequence: usize,
+        content_type: &str,
+    ) -> Value {
+        let response = json!({
+            "__bionic_binary": true,
+            "content_type": content_type,
+            "content_base64": base64::engine::general_purpose::STANDARD.encode(b"file bytes"),
+        });
+        persist_binary_response("drive_get", sequence, response, filesystem, extractor)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn downloaded_documents_get_their_text_written_beside_them() {
+        let (endpoint, requests) =
+            doc_engine(r#"{"results":[{"content":"Quarterly report"}]}"#).await;
+        let extractor = DocumentExtractor::new(endpoint, EXTRACTION_BUDGET);
+        let filesystem = InMemoryFs::new();
+        let docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+        for (sequence, content_type, file, text) in [
+            (
+                0,
+                "application/pdf; charset=binary",
+                "output.pdf",
+                "output.md",
+            ),
+            (1, docx, "output-2.docx", "output-2.md"),
+        ] {
+            let result = save(&filesystem, &extractor, sequence, content_type).await;
+            let directory = "/home/user/output/drive_get";
+            assert_eq!(result["path"], format!("{directory}/{file}"));
+            assert_eq!(result["text_path"], format!("{directory}/{text}"));
+            assert!(result.get("content_base64").is_none());
+            let saved = filesystem
+                .read_file(Path::new(&format!("{directory}/{text}")))
+                .await
+                .unwrap();
+            assert_eq!(saved, b"Quarterly report");
+            let request = requests.lock().unwrap()[sequence].clone();
+            assert!(request.starts_with("POST /extract "));
+            assert!(request.contains(&format!("filename=\"{file}\"")));
+            assert!(request.contains("file bytes"));
+        }
+    }
+
+    #[tokio::test]
+    async fn other_binaries_are_saved_without_extraction() {
+        let (endpoint, requests) = doc_engine("[]").await;
+        let extractor = DocumentExtractor::new(endpoint, EXTRACTION_BUDGET);
+        let result = save(&InMemoryFs::new(), &extractor, 0, "application/zip").await;
+        assert_eq!(result["path"], "/home/user/output/drive_get/output.bin");
+        assert!(result.get("text_path").is_none() && result.get("text_error").is_none());
+        assert!(requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_extraction_keeps_the_download_and_drops_older_text() {
+        let filesystem = InMemoryFs::new();
+        let (endpoint, _) = doc_engine(r#"[{"content":"first file"}]"#).await;
+        let working = DocumentExtractor::new(endpoint, EXTRACTION_BUDGET);
+        save(&filesystem, &working, 0, "application/pdf").await;
+        // Port 9 (discard) has nothing listening, so the request fails to connect.
+        let broken = DocumentExtractor::new("http://127.0.0.1:9".into(), EXTRACTION_BUDGET);
+        let result = save(&filesystem, &broken, 0, "application/pdf").await;
+        assert!(result.get("text_path").is_none());
+        assert!(result["text_error"].is_string());
+        let path = |name: &str| format!("/home/user/output/drive_get/{name}");
+        assert!(filesystem
+            .exists(Path::new(&path("output.pdf")))
+            .await
+            .unwrap());
+        assert!(!filesystem
+            .exists(Path::new(&path("output.md")))
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn extraction_stops_when_the_run_has_used_its_time() {
+        // Accepts connections but never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let extractor = DocumentExtractor::new(endpoint, Duration::from_millis(200));
+        let filesystem = InMemoryFs::new();
+        let started = Instant::now();
+        for sequence in 0..5 {
+            let result = save(&filesystem, &extractor, sequence, "application/pdf").await;
+            assert!(result["path"].is_string());
+            assert!(result["text_error"].is_string());
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(extractor.remaining.lock().await.is_zero());
     }
 
     #[tokio::test]
